@@ -275,12 +275,12 @@ Evaluated on N synthetic documents generated from `simulate.py` with known true 
 
 | Metric | Result |
 | --- | --- |
-| Extraction accuracy (exact match per field) | XX% |
-| Hallucinated facts caught by validation | X% |
-| Wrong facts that passed validation | X% |
-| Final decision matches the one made with true evidence | XX% |
-| Explanation faithfulness (numbers found in trace) | XX% |
-| Median latency / cost per document | X.X s / $X.XXX |
+| Extraction accuracy (exact match per field) | Pending live run |
+| Hallucinated facts caught by validation | Pending live run |
+| Wrong facts that passed validation | Pending live run |
+| Final decision matches the one made with true evidence | Pending live run |
+| Explanation faithfulness (numbers found in trace) | Pending live run |
+| Median latency / cost per document | Pending live run |
 
 The most important number is "wrong facts that passed validation", because that is the failure the safeguards cannot see.
 
