@@ -5,28 +5,35 @@ Most systems give you Decision: APPROVE and stop there. I wanted one that can an
 
 The demo is loan approval, because it has clear evidence, hard policy rules, and outcomes you can check later (repaid or defaulted). Nothing in the engine is loan-specific though. Swap the sources and rules and it works for claims, fraud, hiring, or anything else that ends in a decision with a later result.
 
-> **Status:** working prototype. Every number below comes from a synthetic data simulator, not real loans. Read the [Limitations](#limitations) before drawing conclusions.
+An LLM layer reads documents into evidence and explains traces to human reviewers. It never makes the decision.
+
+> Status: working prototype. Every number below comes from a synthetic data simulator, not real loans. Read the [Limitations](#limitations) before drawing conclusions.
 
 This started as my Smart India Hackathon project. I wanted to understand how a system could check its own decisions against real outcomes and learn from its mistakes, instead of just producing a score. Loan approval was my test case, but the engine isn't tied to it. "The biggest lesson was that better accuracy can just mean the system learned when not to decide."
 
 ## What it does
 
 | Requirement | Where | How it's checked |
+| --- | --- | --- |
 | Show which evidence was used | `trustchain.py` (`evidence_used` in each trace) | tests, `check_all.py` |
 | Track where each fact came from | evidence graph, per-source reliability | tests |
 | Detect conflicting evidence | `conflicts.py` | demo 2, tests |
 | Estimate confidence | `confidence.py`, plus learned calibration | demo 3, tests |
 | Flag missing information | `missing_information`, forces `ESCALATE` | tests |
-| Machine-readable trace | one JSON file per decision |`/trace/{id}`|
+| Machine-readable trace | one JSON file per decision | `/trace/{id}` |
 | Compare prediction to outcome | `feedback.py` | demo 4, tests |
 | Work out why a decision was wrong | `attribution.py` | demo 5, tests |
 | Update future confidence | `learning.py` | demo 6, held-out test |
-
+| Extract evidence from documents | `llm_layer.py` (`/extract`), with quote and schema validation | demo 7, `eval_llm.py` |
+| Explain a decision in plain language | `llm_layer.py` (`/explain/{id}`), with a check that every number appears in the trace | `eval_llm.py` |
+| Help a human reviewer on escalated cases | `llm_layer.py` (`/review/{id}`), read-only agent | demo 7 |
 
 ## How it works
 
-mermaid
+```mermaid
 flowchart TD
+    DOC["Documents<br/>salary slip, statement"] --> L1["LLM extractor<br/>(validated)"]
+    L1 --> A
     A["Evidence<br/>value, source, timestamp"] --> B["Evidence graph"]
     B --> C["Conflict detector"]
     B --> D["Rules and hard policy"]
@@ -36,14 +43,19 @@ flowchart TD
     D --> F
     E --> F
     F --> G[("Audit trace")]
+    G --> L2["LLM explainer<br/>and reviewer agent"]
+    L2 --> HU["Human reviewer"]
     G --> H["Outcome arrives later"]
     H --> I["Error attribution"]
     H --> J["Learning"]
     J --> D
     J --> E
+    J -.->|"source reliability"| L1
     I --> K["Policy review report"]
     J --> K
+```
 
+The LLM never sits in the decision path. Its extracted facts enter as just another source and go through the same conflict and confidence checks.
 
 Decisions are made in this order:
 
@@ -65,13 +77,13 @@ So whenever the evidence conflicts, is incomplete, or the engine isn't sure, it 
 
 **Error attribution.** For each wrong decision, the engine is replayed with one thing changed (a rule removed, a source dropped, the threshold moved by up to 0.15) to see if that would have fixed it. Some heuristics are added on top for near-threshold values, missing evidence, conflicts, and stale data. Each error gets a ranked list of causes whose shares add up to 1, or `IRREDUCIBLE_RISK` if nothing explains it.
 
-**Learning.** From recorded outcomes it learns a confidence calibrator (isotonic regression), new rule weights (logistic regression, blended 50/50 with the old ones), and small source-reliability adjustments. It also writes a policy review report. Hard policy rules are never changed automatically.
+**Learning.** From recorded outcomes it learns a confidence calibrator (isotonic regression), new rule weights (logistic regression, blended 50/50 with the old ones), and small source-reliability adjustments, including for `llm_extractor`. It also writes a policy review report. Hard policy rules are never changed automatically.
 
 ## Example trace (trimmed)
 
 The credit bureau says 712, but the applicant's own form says 540:
 
-json
+```json
 {
   "case_id": "loan-0042",
   "decision": "ESCALATE",
@@ -98,6 +110,7 @@ json
   "outcome": null,
   "error_attribution": null
 }
+```
 
 The full trace also has the reasoning path, the raw inputs (so a decision can be replayed), and the evidence graph. When an outcome comes in, `outcome` and `error_attribution` get filled.
 
@@ -108,7 +121,7 @@ Needs Python 3.10+.
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install fastapi uvicorn streamlit pandas numpy scikit-learn pydantic plotly pytest httpx requests
+pip install fastapi uvicorn streamlit pandas numpy scikit-learn pydantic plotly pytest httpx requests anthropic langgraph
 ```
 
 To check everything at once:
@@ -117,7 +130,7 @@ To check everything at once:
 python check_all.py
 ```
 
-This runs the file checks, syntax checks, all 47 tests, each demo, the API (on its own port with temporary data), and the dashboard (headless). It should end with `10/10 checks passed` and `ALL GOOD`.
+This runs the file checks, syntax checks, all tests, each demo, the API (on its own port with temporary data), and the dashboard (headless). It should end with `ALL GOOD`. Tests that call the LLM are skipped if no API key is set.
 
 Individual pieces:
 
@@ -134,6 +147,23 @@ uvicorn api:app --port 8000       # docs at http://127.0.0.1:8000/docs
 python -m demos.demo_api          # in a second terminal, runs against the live API
 ```
 
+LLM layer (needs an API key):
+
+```bash
+export ANTHROPIC_API_KEY=your_key
+export LLM_MODEL=claude-haiku-5-5          # extraction
+export LLM_REASON_MODEL=claude-sonnet-5-5  # explanations and reviewer agent
+
+python -m demos.demo_step7        # LLM extraction and explanation on sample documents
+python eval_llm.py                # LLM evaluation on noisy synthetic documents
+
+# with the API running
+curl -s -X POST http://127.0.0.1:8000/extract -H "Content-Type: application/json" \
+  -d '{"text":"Monthly salary: Rs. 41,000"}'
+curl -s http://127.0.0.1:8000/explain/c-1
+curl -s -X POST http://127.0.0.1:8000/review/c-1
+```
+
 ### Project layout
 
 ```
@@ -144,6 +174,8 @@ trustchain/
 ├── feedback.py        # trace store, outcomes, calibration report
 ├── attribution.py     # counterfactual error attribution
 ├── learning.py        # calibration, rule weights, source reliability, policy review
+├── llm_layer.py       # LLM evidence extraction, grounded explanations, reviewer agent
+├── eval_llm.py        # LLM evaluation on noisy synthetic documents
 ├── simulate.py        # synthetic applicants with a hidden true risk
 ├── api.py             # FastAPI service
 ├── dashboard.py       # Streamlit dashboard
@@ -161,6 +193,7 @@ Before learning, on 300 simulated loans: accuracy was 63.5% while average stated
 After learning, on 1,000 cases that weren't in training:
 
 | Metric | Before | After |
+| --- | --- | --- |
 | Autonomous coverage | 90.4% | 54.5% |
 | Accuracy on autonomous decisions | 61.6% | 88.6% |
 | Brier score (lower is better) | 0.194 | 0.072 |
@@ -173,12 +206,16 @@ Reading this honestly: confidence became much more accurate (ECE 0.182 to 0.017)
 ## REST API
 
 | Endpoint | What it does |
+| --- | --- |
 | `POST /decide` | Takes evidence, returns a decision and trace (`?include_graph=true` adds the graph) |
 | `POST /outcome` | Records what happened, scores the prediction, attributes the error if it was wrong |
 | `GET /trace/{case_id}` | Returns a stored trace |
 | `POST /learn` | Retrains from outcome-labelled traces; runs a held-out check once there are 200+ cases |
 | `GET /report` | Calibration report over all traces |
 | `GET /health` | Status, engine version, calibration state |
+| `POST /extract` | LLM: reads document text, returns validated evidence with quotes |
+| `GET /explain/{case_id}` | LLM: plain-language explanation of a stored trace |
+| `POST /review/{case_id}` | LLM agent: suggestions and a drafted info request for an escalated case |
 
 ```bash
 curl -s -X POST http://127.0.0.1:8000/decide -H "Content-Type: application/json" \
@@ -198,19 +235,76 @@ A few things to know:
 - If an outcome arrives after the engine was retrained, attribution is skipped (with a note), since replaying on a different engine would blame the wrong thing.
 - Learned state is saved to `api_state.json` and reloaded on restart. Traces go in `api_traces/`. You can change both with `TRUSTCHAIN_TRACES` and `TRUSTCHAIN_STATE`.
 
+## LLM layer
+
+The decision engine stays deterministic, so the LLM never makes a decision. I use it at the edges, where the input is messy language: reading documents into evidence, explaining traces, and helping a human reviewer on escalated cases. Everything it produces goes through the same evidence, conflict, and confidence machinery as any other source.
+
+**Models.** Claude Haiku 5.5 for extraction (narrow task, called often, so cheap and fast). Claude Sonnet 5.5 for explanations and the reviewer agent (needs better reasoning over a trace). No fine-tuning. Model names are set by environment variable.
+
+### 1. Evidence extraction: `POST /extract`
+Reads a salary slip or bank statement and returns structured facts, each with the exact quote and page it came from. Facts enter as source `llm_extractor` with its own reliability score, which the learning step updates from outcomes like any other source. If the LLM disagrees with the bureau or the applicant form, the conflict detector raises `SOURCE_DISAGREEMENT`, and a decision-flipping conflict on a hard rule escalates the case.
+
+An extracted fact looks like this in the trace:
+
+```json
+{"id": "e3", "field": "monthly_income", "value": 41000, "source": "llm_extractor",
+ "source_reliability": 0.70, "quote": "Monthly salary: Rs. 41,000"}
+```
+
+Before a fact is accepted it must:
+- parse as valid JSON and match a schema
+- use a known field name
+- carry a quote that appears verbatim in the document
+- pass a range check (for example, credit score between 300 and 900)
+
+Anything else is dropped and logged. Extraction runs twice with different prompts, and if the two runs disagree on a value the fact is treated as missing, which forces escalation instead of a guess.
+
+### 2. Grounded explanations: `GET /explain/{case_id}`
+Turns a stored trace into a short explanation for a reviewer. The model sees only the trace. A checker then extracts every number and rule ID from the explanation and confirms each exists in the trace. If any do not, the explanation is rejected and the raw trace is shown instead.
+
+### 3. Reviewer agent (LangGraph): `POST /review/{case_id}`
+For `ESCALATE` cases, an agent with read-only tools helps the human:
+- `get_trace`, to read the case
+- `find_similar_cases`, to look up past cases with outcomes
+- `draft_info_request`, to write a message asking the applicant for missing or conflicting documents
+
+The agent suggests and drafts. It cannot approve, reject, or change a rule.
+
+### Evaluation
+Evaluated on N synthetic documents generated from `simulate.py` with known true values, with noise added (typos, reordered fields, mixed formats, distractor numbers). To test messier text I also run extraction on the SROIE receipts benchmark (field accuracy only, since receipts are not loan documents).
+
+| Metric | Result |
+| --- | --- |
+| Extraction accuracy (exact match per field) | XX% |
+| Hallucinated facts caught by validation | X% |
+| Wrong facts that passed validation | X% |
+| Final decision matches the one made with true evidence | XX% |
+| Explanation faithfulness (numbers found in trace) | XX% |
+| Median latency / cost per document | X.X s / $X.XXX |
+
+The most important number is "wrong facts that passed validation", because that is the failure the safeguards cannot see.
+
+### Limits
+- Test documents are synthetic. Real scans, OCR errors, and handwriting will score lower, and these numbers will not carry over.
+- The quote check stops invented facts but not misread ones, such as picking the wrong month's salary.
+- A document can contain text that tries to instruct the model. Schema and range checks limit the damage, but this is not a complete defense.
+- The starting reliability of `llm_extractor` is a hand-picked value until enough outcomes exist to learn it.
+
 ## Design choices
 
 1. Escalate instead of guessing when evidence conflicts, is missing, or confidence is low.
 2. Policy belongs to humans. The system points out where a hard rule looks costly but never edits it.
 3. Audit trails are append-only.
 4. Learning is only judged on data it hasn't seen.
-5. Explanations come from replaying the decision, not from a story written afterwards.
+5. Explanations come from replaying the decision, not from a story written afterwards. The LLM explainer only restates the trace, and is rejected if it adds a number that isn't in it.
+6. The LLM never decides. It supplies evidence as just another source, and its output is validated before the engine sees it.
 
 ## Limitations
 
 - **Synthetic data.** The hidden risk formula in the simulator is my own. The percentages show the mechanisms work, not how a real lender would do. The default rate is also low (about 13%), which makes the hard rules look stricter than they might be.
 - **Selection bias.** A real lender rarely finds out whether a rejected applicant would have repaid. The simulator can see that, a real deployment couldn't. It would need a hold-out sample of near-threshold rejections, or the policy review numbers will be skewed.
-- **Rule-based, not a neural model.** That's on purpose, for transparency. Learning only adjusts weights, reliabilities, and confidence, never the rules.
+- **Rule-based decisions, not a neural model.** That's on purpose, for transparency. Learning only adjusts weights, reliabilities, and confidence, never the rules. The LLM only reads documents and explains traces.
+- **LLM results are synthetic-only.** See the LLM layer limits above.
 - **Source-reliability learning is weak.** In the demo it rests on about 37 conflicts, so the updates are small and not well supported.
 - **Attribution is counterfactual, not proof of cause.** It shows what would have flipped a decision. That's a strong hint but not certainty. Four false approves is too few to conclude anything.
 - **The confidence weights are starting points,** not derived values. Calibration fixes their output, but only as well as the data allows.
@@ -224,6 +318,7 @@ A few things to know:
 3. List the `required_fields` whose absence should escalate.
 4. Decide what an outcome is and how a decision maps to a prediction (`evaluate()` in `feedback.py`).
 5. Replace `simulate.py` with real data, or keep it for testing.
+6. Update the allowed fields and range checks in `llm_layer.py` if you want document extraction for your domain.
 
 ## Next steps
 
@@ -231,6 +326,7 @@ A few things to know:
 - Handle selection bias when learning (hold-out sampling or reject inference).
 - Support non-numeric rules, and learned thresholds that a human approves.
 - Let the dashboard read the API's trace store directly.
+- Add OCR for scanned documents, and test the extractor on real anonymized documents.
 
 ## API life cycle
 
@@ -238,13 +334,20 @@ A few things to know:
 sequenceDiagram
     participant C as Client
     participant API as TrustChain API
+    participant L as LLM layer
     participant E as Engine
     participant S as Trace store
+    C->>API: POST /extract with document text
+    API->>L: extract and validate facts
+    L-->>API: evidence (source llm_extractor)
     C->>API: POST /decide with evidence
     API->>E: decide
     E-->>API: decision and audit trace
     API->>S: save trace
     API-->>C: trace
+    C->>API: GET /explain/{case_id}
+    API->>L: explain trace, check numbers
+    L-->>C: plain-language explanation
     Note over C,S: later, when reality is known
     C->>API: POST /outcome REPAID or DEFAULTED
     API->>S: attach outcome, score the prediction
@@ -253,6 +356,7 @@ sequenceDiagram
     API->>S: read outcome-labelled traces
     API->>E: retrain, swap engine, version plus 1
 ```
+
 ## License
 
 MIT, see [LICENSE](LICENSE). Copyright (c) 2026 GULAM Ahmad.
