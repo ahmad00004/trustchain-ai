@@ -1,9 +1,14 @@
 .venv/
 __pycache__/
+*.pyc
 .pytest_cache/
-traces/
+.env
+*.env
 api_traces/
 api_state.json
-learned_state.json
+api.py.bak
 .DS_Store
-trustchain_backup_*.zip
+check_all.py.bak
+traces/
+learned_state.json
+eval_results.json

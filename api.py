@@ -23,6 +23,9 @@ from trustchain import Evidence, build_demo_engine
 from feedback import TraceStore, record_outcome, calibration_report
 from attribution import attribute_trace
 from learning import Calibrator, train, evaluate_engine
+import copy
+from llm_layer import (LLMUnavailable, extract_evidence, explain_trace,
+                       review_case, SOURCE_ID as LLM_SOURCE_ID)
 
 Scalar = Union[int, float, str, bool]
 
@@ -45,6 +48,10 @@ class OutcomeRequest(BaseModel):
     actual: Literal["REPAID", "DEFAULTED"]
 
 
+class ExtractRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=50000, description="document text (salary slip, statement)")
+
+
 class LearnRequest(BaseModel):
     min_cases: int = Field(100, ge=20, description="minimum outcome-labelled traces required")
 
@@ -53,6 +60,13 @@ class LearnRequest(BaseModel):
 def base_engine():
     e = build_demo_engine()
     e.max_age_days = {"credit_score": 90, "dti": 90}
+    if LLM_SOURCE_ID not in e.sources and e.sources:
+        llm = copy.copy(next(iter(e.sources.values())))
+        for attr in ("id", "source_id", "name"):
+            if hasattr(llm, attr):
+                setattr(llm, attr, LLM_SOURCE_ID)
+        llm.reliability = 0.70            # hand-picked starting value; /learn updates it
+        e.sources[LLM_SOURCE_ID] = llm
     return e
 
 
@@ -182,6 +196,44 @@ def create_app(trace_dir: Optional[str] = None, state_path: Optional[str] = None
                 "calibrator_fitted": state["calibrator"] is not None, "holdout": holdout,
                 "policy_review": state["policy_review"],
                 "note": "hard policy rules are never changed automatically; policy_review is a report for humans"}
+
+    # ------------------------------------------------------------ LLM layer
+    # The LLM never decides. These endpoints only read, explain and suggest.
+    def _llm(fn):
+        try:
+            return fn()
+        except HTTPException:
+            raise
+        except LLMUnavailable as exc:
+            raise HTTPException(503, f"LLM unavailable: {exc}")
+        except Exception as exc:
+            raise HTTPException(502, f"LLM call failed: {type(exc).__name__}: {exc}")
+
+    @app.post("/extract")
+    def extract(req: ExtractRequest):
+        result = _llm(lambda: extract_evidence(req.text))
+        # 'evidence' can be passed straight to POST /decide
+        return {"evidence": result["evidence"], "disagreements": result["disagreements"],
+                "dropped": result["dropped"],
+                "note": "facts are validated (schema, range, verbatim quote) and need two agreeing runs"}
+
+    @app.get("/explain/{case_id}")
+    def explain(case_id: str):
+        if not store._path(case_id).exists():
+            raise HTTPException(404, f"no trace for case_id {case_id!r}")
+        return _llm(lambda: explain_trace(store.load(case_id)))
+
+    @app.post("/review/{case_id}")
+    def review(case_id: str):
+        if not store._path(case_id).exists():
+            raise HTTPException(404, f"no trace for case_id {case_id!r}")
+        result = _llm(lambda: review_case(
+            case_id,
+            get_trace=lambda cid: store.load(cid) if store._path(cid).exists() else None,
+            list_traces=store.all))
+        if "error" in result:
+            raise HTTPException(409, result["error"])
+        return result
 
     return app
 

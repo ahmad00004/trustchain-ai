@@ -55,6 +55,8 @@ EXPECTED_FILES = {
     "tests/test_trustchain.py": 80, "tests/test_feedback.py": 30, "tests/test_attribution.py": 40, "tests/test_learning.py": 50,
     "tests/test_api.py": 90, "demos/demo_step2.py": 15, "demos/demo_step3.py": 15, "demos/demo_step4.py": 10, "demos/demo_step5.py": 15,
     "demos/demo_step6.py": 30, "demos/demo_api.py": 30,
+    "llm_layer.py": 200, "eval_llm.py": 80, "demos/demo_step7.py": 30,
+    "tests/test_llm_offline.py": 50, "tests/test_api_llm.py": 30,
 }
 
 
@@ -81,7 +83,7 @@ def pytest_all():
     out = run([PY, "-m", "pytest", "-q", "-p", "no:cacheprovider"] + sorted(f for f in EXPECTED_FILES if f.startswith("tests/test_")))
     m = re.search(r"(\d+) passed", out.stdout)
     assert out.returncode == 0 and m, out.stdout[-900:]
-    assert int(m.group(1)) >= 47, f"only {m.group(1)} tests passed (expected 47)"
+    assert int(m.group(1)) >= 59, f"only {m.group(1)} tests passed (expected 59)"
     return f"{m.group(1)} passed"
 
 
